@@ -2,7 +2,7 @@
 // @name         Shorts Limiter
 // @name:ko      쇼츠 리미터
 // @namespace    https://github.com/knaae/shorts-limiter
-// @version      1.1.2
+// @version      1.1.3
 // @description  유튜브 쇼츠를 고정 윈도우(T분마다 N개)로 제한하고, 내가 많이 본 것과 오래 본 것을 보여줍니다. 기록은 내 브라우저에만 저장됩니다.
 // @author       knaae
 // @license      MIT
@@ -18,13 +18,14 @@
 // ==/UserScript==
 
 /*
- * Shorts Limiter v1.1.2
+ * Shorts Limiter v1.1.3
  * 실행 환경: Violentmonkey(오픈소스, 권장) / Tampermonkey
  *
  * 규칙
  *  - 고정 윈도우: 하루를 T분 구간으로 나눔 (T=30 → 23:00~23:30, 23:30~00:00 ...)
  *  - 한 구간에서 쇼츠를 N개 보면, 구간이 끝날 때까지 차단 화면
  *  - 쇼츠에 "들어가는 순간" 1개로 카운트 (1초 만에 넘겨도 1개)
+ *  - 광고 쇼츠("스폰서" 표시)는 기록만 하고 개수에서는 뺌 (v1.1.3)
  *
  * 기록
  *  - 영상 ID, 제목, 채널, 진입·이탈 시각, 체류 시간(탭이 보이던 시간만), 차단 여부
@@ -39,9 +40,10 @@
     WINDOW_MINUTES: 30,           // T: 고정 윈도우 길이(분)
     MAX_VIDEOS: 20,               // N: 한 구간에서 허용하는 영상 수
     META_DELAYS_MS: [1200, 3000, 6000], // 제목·채널을 다시 읽는 시점
+    AD_CHECK_MS: [800, 2000, 4000],     // 광고 표시를 확인하는 시점 (v1.1.3)
     POLL_MS: 1000,                // 주소 변경 감지 보조 주기
   };
-  const VERSION = '1.1.2';
+  const VERSION = '1.1.3';
   const KEY_LOGS = 'sl_logs';
   const KEY_USER = 'sl_user';
   const KEY_INSTALLED = 'sl_installed_at';
@@ -84,9 +86,9 @@
     return Math.floor((t - offset) / WINDOW_MS) * WINDOW_MS + offset;
   }
 
-  // 현재 구간에서 이미 본(차단되지 않은) 영상 수
+  // 현재 구간에서 이미 본 영상 수 (차단된 시도와 광고는 빼고 셈)
   function countInWindow(ws) {
-    return loadLogs().filter((l) => !l.blocked && l.enteredAt >= ws && l.enteredAt < ws + WINDOW_MS).length;
+    return loadLogs().filter((l) => !l.blocked && !l.ad && l.enteredAt >= ws && l.enteredAt < ws + WINDOW_MS).length;
   }
 
   const pad = (n) => String(n).padStart(2, '0');
@@ -154,6 +156,7 @@
     };
     fetchOEmbed(base.id, videoId);
     CONFIG.META_DELAYS_MS.forEach((d) => setTimeout(() => captureMeta(base.id, videoId), d));
+    CONFIG.AD_CHECK_MS.forEach((d) => setTimeout(() => checkAd(base.id, videoId), d));
   }
 
   // 유튜브 공식 oEmbed(같은 youtube.com 주소)로 제목·채널 조회
@@ -234,6 +237,41 @@
     ]);
   }
 
+  // ───────────────────────── 광고 쇼츠 구분 (v1.1.3) ─────────────────────────
+  // 사용자 피드백: "프리미엄이 아닌데 광고 때문에 개수가 줄었다"
+  // 광고 쇼츠에는 광고주 이름 아래 "스폰서" 표시와 "사이트 방문" 버튼이 뜸.
+  // 쇼츠에 들어가면 일단 1개로 기록하고, 잠시 뒤 화면에 광고 표시가 보이면
+  // 그 기록에 ad: true를 붙여 개수에서 뺌 (기록 자체는 남김)
+  const AD_LABELS = new Set(['스폰서', 'Sponsored', '광고']);
+  const AD_SELECTORS = ['ytd-ad-slot-renderer', 'ytd-in-feed-ad-layout-renderer', 'ad-badge-view-model'];
+
+  function onScreen(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 &&
+      r.top < window.innerHeight && r.left < window.innerWidth;
+  }
+
+  function isAdOnScreen() {
+    for (const s of AD_SELECTORS) {
+      for (const el of document.querySelectorAll(s)) if (onScreen(el)) return true;
+    }
+    // 화면 구조가 바뀌어도 찾을 수 있게, 글자만 있는 요소 중 "스폰서" 등과 정확히 같은 것을 찾음
+    const root = document.querySelector(ACTIVE) || document.querySelector('ytd-shorts') || document.body;
+    for (const el of root.querySelectorAll('span, div, p, yt-formatted-string, badge-shape')) {
+      if (el.childElementCount) continue;
+      if (AD_LABELS.has(el.textContent.trim()) && onScreen(el)) return true;
+    }
+    return false;
+  }
+
+  function checkAd(id, videoId) {
+    // 아직 같은 영상에 머물러 있을 때만 확인 (다음 영상 화면을 보고 잘못 판단하는 것 방지)
+    if (!current || current.id !== id || getShortId(location.pathname) !== videoId) return;
+    const entry = loadLogs().find((l) => l.id === id);
+    if (!entry || entry.ad) return;
+    if (isAdOnScreen()) updateEntry(id, { ad: true });
+  }
+
   function captureMeta(id, videoId) {
     // 아직 같은 영상에 머물러 있을 때만 읽음 (다음 영상 제목이 섞이는 것 방지)
     if (!current || current.id !== id || getShortId(location.pathname) !== videoId) return;
@@ -266,7 +304,7 @@
   }
 
   function analyze(logs, minDwellCount) {
-    const watched = logs.filter((l) => !l.blocked);
+    const watched = logs.filter((l) => !l.blocked && !l.ad); // 광고는 시청 통계에서도 뺌
     const map = new Map();
     const hours = new Array(24).fill(0);
     let totalMs = 0, timed = 0, skipped = 0;
@@ -289,7 +327,8 @@
     const topics = [...map.values()].map((m) => ({ ...m, avgMs: m.timed ? m.ms / m.timed : 0 }));
     return {
       watched: watched.length,
-      blocked: logs.length - watched.length,
+      blocked: logs.filter((l) => l.blocked).length,
+      ads: logs.filter((l) => l.ad).length,
       totalMs,
       skipRate: timed ? skipped / timed : null,
       hours,
@@ -579,6 +618,7 @@
     stat('총 시청 시간', fmtDur(a.totalMs));
     stat('3초 안에 넘긴 비율', a.skipRate == null ? '-' : `${Math.round(a.skipRate * 100)}%`);
     stat('차단된 시도', `${a.blocked}회`);
+    stat('광고 (개수에서 뺌)', `${a.ads}개`);
 
     // 한 줄 해석
     const insight = el('div', insightOf(a) || ' ', {
@@ -618,7 +658,7 @@
   // 익명 내보내기에 포함할 항목 (시간·카운트 정보만)
   const ANON_FIELDS = [
     'id', 'userTag', 'enteredAt', 'leftAt', 'dwellMs', 'visibleMs',
-    'windowStart', 'windowMinutes', 'maxVideos', 'countBefore', 'scriptVersion', 'blocked',
+    'windowStart', 'windowMinutes', 'maxVideos', 'countBefore', 'scriptVersion', 'blocked', 'ad',
   ];
 
   function exportLogs(anonymize) {
@@ -669,7 +709,7 @@
       `규칙: ${CONFIG.WINDOW_MINUTES}분마다 ${CONFIG.MAX_VIDEOS}개\n` +
       `현재 구간: ${fmtTime(ws)} ~ ${fmtTime(ws + WINDOW_MS)}\n` +
       `이번 구간 시청: ${countInWindow(ws)} / ${CONFIG.MAX_VIDEOS}\n` +
-      `전체 기록: ${logs.length}건 (차단 시도 ${logs.filter((l) => l.blocked).length}건)`
+      `전체 기록: ${logs.length}건 (차단 시도 ${logs.filter((l) => l.blocked).length}건, 광고 ${logs.filter((l) => l.ad).length}건)`
     );
   });
 
@@ -687,7 +727,8 @@
         return `${i + 1}. ${fmtTime(l.enteredAt)} · 차단됨 (이번 구간 ${l.countBefore}개 시청 후)`;
       }
       const sec = l.visibleMs != null ? `${Math.round(l.visibleMs / 1000)}초` : '시청 중';
-      return `${i + 1}. ${fmtTime(l.enteredAt)} · ${sec}\n   제목: ${l.title || '(못 읽음)'}\n   채널: ${l.channel || '(못 읽음)'}`;
+      const ad = l.ad ? ' · 광고 (개수에서 뺌)' : '';
+      return `${i + 1}. ${fmtTime(l.enteredAt)} · ${sec}${ad}\n   제목: ${l.title || '(못 읽음)'}\n   채널: ${l.channel || '(못 읽음)'}`;
     });
     alert('최근 기록 5건\n\n' + lines.join('\n'));
   });
